@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "VTU Auto Player",
+  "version": "3.0",
+
+  "permissions": [
+    "scripting",
+    "activeTab",
+    "storage"
+  ],
+
+  "host_permissions": [
+    "https://online.vtu.ac.in/*"
+  ],
+
+  "action": {
+    "default_popup": "popup.html"
+  }
+}
