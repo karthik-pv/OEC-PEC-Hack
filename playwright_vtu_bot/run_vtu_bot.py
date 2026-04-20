@@ -25,6 +25,9 @@ STUCK_RECOVERY_COOLDOWN_SECONDS = 8.0
 BLACK_PLAYER_SOFT_RECOVERY_TICKS = 8
 BLACK_PLAYER_HARD_RECOVERY_TICKS = 30
 BLACK_PLAYER_RECOVERY_COOLDOWN_SECONDS = 8.0
+POST_NAV_START_TRIES = 5
+POST_NAV_RATE_SETTLE_SECONDS = 1.0
+POST_NAV_VERIFY_TIMEOUT_SECONDS = 2.4
 
 
 class VtuPlaywrightBot:
@@ -571,6 +574,152 @@ class VtuPlaywrightBot:
 		except PlaywrightError:
 			return None
 
+	def _click_lecture_by_key(self, lecture_key: str) -> bool:
+		target = (lecture_key or "").strip().lower()
+		if not target:
+			return False
+
+		try:
+			return bool(
+				self.page.evaluate(
+					r"""(targetKey) => {
+						const norm = (value) => String(value || "").replace(/\s+/g, " ").trim();
+						const lectureKeyFromText = (text) => {
+							const normalized = norm(text);
+							const cleaned = norm(
+								normalized
+									.replace(/\bplaying\b/gi, "")
+									.replace(/\bcompleted\b/gi, "")
+									.replace(/\bin\s*progress\b/gi, "")
+									.replace(/\d{1,3}%/g, "")
+									.replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "")
+							);
+							const match = cleaned.match(/\b(?:lec(?:ture)?)\s*\d+\b[^|]*/i);
+							return norm((match ? match[0] : cleaned).slice(0, 140)).toLowerCase();
+						};
+
+						const rows = Array.from(document.querySelectorAll("div.cursor-pointer")).filter((row) => {
+							return /\b(?:lec(?:ture)?)\s*\d+\b/i.test(norm(row.textContent));
+						});
+
+						const row = rows.find((item) => lectureKeyFromText(item.textContent) === targetKey);
+						if (!row) {
+							return false;
+						}
+
+						try {
+							row.scrollIntoView({ behavior: "auto", block: "center" });
+						} catch {}
+
+						try {
+							row.click();
+							return true;
+						} catch {
+							return false;
+						}
+					}""",
+					target,
+				)
+			)
+		except PlaywrightError:
+			return False
+
+	def _post_navigation_start(self, lecture_key: str, previous_video_key: str) -> None:
+		target = (lecture_key or "").strip().lower()
+		previous_key = (previous_video_key or "").strip().lower()
+		self._log("Post-navigation: attempting playback handoff to next lecture.")
+
+		if target:
+			selected = False
+			for _ in range(3):
+				selected = self._click_lecture_by_key(target)
+				if selected:
+					break
+				time.sleep(0.2)
+			if selected:
+				self._log("Post-navigation: re-selected target lecture row.")
+
+		self.active_frame = None
+		self.current_video_key = None
+		self.last_play_attempt_at = 0.0
+		self.last_forced_unpause_at = 0.0
+		self.last_rate_apply_at = 0.0
+		self.rebind_not_before = time.time() + 0.3
+
+		for attempt in range(1, POST_NAV_START_TRIES + 1):
+			frame = self._ensure_active_frame()
+			if not frame:
+				time.sleep(0.35)
+				continue
+
+			self._apply_playback_rate(frame, force=True)
+			
+			# Wait a bit after setting rate to let it settle
+			time.sleep(3.0) 
+			
+			state = self._read_video_state(frame)
+			if state and state.get("paused"):
+				self._log("Video is paused after navigation. Executing kickstart.")
+				self.kickstart_playback()
+
+			self._force_unpause(frame, f"post-navigation-attempt-{attempt}", force=True)
+			self._request_play(f"post-navigation-attempt-{attempt}", force=True)
+
+			state = self._read_video_state(frame)
+			frame_key = (self._video_key_from_frame(frame) or "").strip().lower()
+			if state:
+				paused = bool(state.get("paused"))
+				ended = bool(state.get("ended"))
+				current_time = float(state.get("currentTime") or 0.0)
+				duration = float(state.get("duration") or 0.0)
+				near_end = duration > 0 and current_time >= (duration - 0.4)
+				same_as_previous = bool(previous_key and frame_key and frame_key == previous_key)
+
+				if not paused and not ended and not near_end and not same_as_previous:
+					self._log(
+						f"Post-navigation start confirmed on attempt {attempt} "
+						f"at t={current_time:.1f}s videoKey={frame_key or 'unknown'}."
+					)
+					return
+
+			self._log(
+				f"Post-navigation attempt {attempt}: still not playing after rate settle; running kickstart."
+			)
+			self.kickstart_playback()
+
+			verify_deadline = time.time() + POST_NAV_VERIFY_TIMEOUT_SECONDS
+			while time.time() < verify_deadline:
+				verify_frame = self._ensure_active_frame()
+				if not verify_frame:
+					time.sleep(0.2)
+					continue
+
+				verify_state = self._read_video_state(verify_frame)
+				verify_key = (self._video_key_from_frame(verify_frame) or "").strip().lower()
+				if verify_state:
+					verify_paused = bool(verify_state.get("paused"))
+					verify_ended = bool(verify_state.get("ended"))
+					verify_current = float(verify_state.get("currentTime") or 0.0)
+					verify_duration = float(verify_state.get("duration") or 0.0)
+					verify_near_end = verify_duration > 0 and verify_current >= (verify_duration - 0.4)
+					verify_same_as_previous = bool(previous_key and verify_key and verify_key == previous_key)
+
+					if not verify_paused and not verify_ended and not verify_near_end and not verify_same_as_previous:
+						self._log(
+							f"Post-navigation start confirmed after kickstart on attempt {attempt} "
+							f"at t={verify_current:.1f}s videoKey={verify_key or 'unknown'}."
+						)
+						return
+
+				self._force_unpause(verify_frame, f"post-navigation-verify-{attempt}", force=True)
+				self._request_play(f"post-navigation-verify-{attempt}", force=True)
+				time.sleep(0.25)
+
+			time.sleep(0.45)
+
+		self._log("Post-navigation start fallback: running kickstart sequence.")
+		self.kickstart_playback()
+
 	def _sync_manual_lecture_switch(self) -> None:
 		lecture_state = self._read_current_lecture_state()
 		if not lecture_state:
@@ -902,6 +1051,7 @@ class VtuPlaywrightBot:
 		self.navigation_in_progress = True
 		try:
 			self._log("Video ended. Trying to move to next lecture/section...")
+			ended_video_key = (self.current_video_key or self.last_ended_video_key or "").strip().lower()
 			max_attempts = 4
 			result: Dict[str, Any] = {"ok": False, "action": "none", "reason": "not-attempted"}
 			for attempt in range(1, max_attempts + 1):
@@ -937,7 +1087,7 @@ class VtuPlaywrightBot:
 				self.last_rate_apply_at = 0.0
 				self.rebind_not_before = time.time() + REBIND_DELAY_AFTER_NAV_SECONDS
 				time.sleep(NAVIGATION_SETTLE_SECONDS)
-				self._request_play("post-navigation", force=True)
+				self._post_navigation_start(next_key, ended_video_key)
 			else:
 				reason = result.get("reason") or "unknown"
 				action = result.get("action") or "none"
