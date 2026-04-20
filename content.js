@@ -33,48 +33,29 @@
 		return null;
 	}
 
-	function waitFor(predicate, timeoutMs, intervalMs) {
-		const timeout = typeof timeoutMs === "number" ? timeoutMs : 8000;
-		const interval = typeof intervalMs === "number" ? intervalMs : 200;
-
+	function sleep(ms) {
 		return new Promise((resolve) => {
-			const start = Date.now();
-
-			const timer = setInterval(() => {
-				let result = false;
-
-				try {
-					result = Boolean(predicate());
-				} catch {
-					result = false;
-				}
-
-				if (result) {
-					clearInterval(timer);
-					resolve(true);
-					return;
-				}
-
-				if (Date.now() - start >= timeout) {
-					clearInterval(timer);
-					resolve(false);
-				}
-			}, interval);
+			setTimeout(resolve, typeof ms === "number" ? ms : 0);
 		});
 	}
 
 	function createController() {
 		const state = {
 			running: false,
-			loopIntervalId: null,
+			syncTimeoutId: null,
 			delayedPlayTimeoutId: null,
+			lastPlayAttemptAt: 0,
+			pageEventsAttached: false,
 			messageListenerAttached: false,
 			activeIframe: null,
 			activeVideoKey: null,
+			lastHandshakeVideoKey: null,
 			navigationInProgress: false,
 			navigationLocked: false,
 			lastEndedVideoKey: null,
-			lastKnownLectureLabel: null
+			lastKnownLectureLabel: null,
+			requiresRebind: true,
+			rebindNotBeforeTs: 0
 		};
 
 		function isVisibleElement(element) {
@@ -83,7 +64,19 @@
 			}
 
 			const rect = element.getBoundingClientRect();
-			return rect.width > 150 && rect.height > 80;
+			const style = window.getComputedStyle(element);
+			if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
+				return false;
+			}
+
+			const hasSize = rect.width > 150 && rect.height > 80;
+			const withinViewport =
+				rect.bottom > 0 &&
+				rect.right > 0 &&
+				rect.top < window.innerHeight &&
+				rect.left < window.innerWidth;
+
+			return hasSize && withinViewport;
 		}
 
 		function getYoutubeIframes() {
@@ -92,6 +85,15 @@
 					"iframe[src*='youtube'], iframe[src*='youtube-nocookie.com'], iframe[src*='youtu.be']"
 				)
 			);
+		}
+
+		function isYoutubeIframeElement(element) {
+			if (!element || !(element instanceof HTMLIFrameElement)) {
+				return false;
+			}
+
+			const src = (element.getAttribute("src") || element.src || "").toLowerCase();
+			return src.includes("youtube") || src.includes("youtube-nocookie.com") || src.includes("youtu.be");
 		}
 
 		function getBestIframe() {
@@ -148,11 +150,73 @@
 			return getVideoKeyFromSrc(iframe.src || "");
 		}
 
-		function refreshActiveIframe() {
-			const iframe = getBestIframe();
+		function setActiveIframe(iframe) {
+			if (!iframe || !iframe.contentWindow || !iframe.isConnected) {
+				state.activeIframe = null;
+				state.activeVideoKey = null;
+				state.lastHandshakeVideoKey = null;
+				state.requiresRebind = true;
+				return null;
+			}
+
+			if (state.activeIframe && state.activeIframe !== iframe) {
+				state.lastHandshakeVideoKey = null;
+			}
+
 			state.activeIframe = iframe;
 			state.activeVideoKey = getVideoKeyFromIframe(iframe);
+			state.requiresRebind = false;
+			state.rebindNotBeforeTs = 0;
 			return iframe;
+		}
+
+		function getIframeByContentWindow(targetWindow) {
+			if (!targetWindow) {
+				return null;
+			}
+
+			const iframes = getYoutubeIframes();
+			for (const iframe of iframes) {
+				if (iframe && iframe.contentWindow === targetWindow) {
+					return iframe;
+				}
+			}
+
+			return null;
+		}
+
+		function refreshActiveIframe() {
+			if (state.activeIframe && state.activeIframe.isConnected && state.activeIframe.contentWindow) {
+				state.activeVideoKey = getVideoKeyFromIframe(state.activeIframe);
+				return state.activeIframe;
+			}
+
+			if (state.activeIframe && (!state.activeIframe.isConnected || !state.activeIframe.contentWindow)) {
+				setActiveIframe(null);
+			}
+
+			if (!state.requiresRebind) {
+				return null;
+			}
+
+			if (Date.now() < state.rebindNotBeforeTs) {
+				return null;
+			}
+
+			const iframe = getBestIframe();
+			if (!iframe) {
+				return null;
+			}
+
+			return setActiveIframe(iframe);
+		}
+
+		function markIframeRebindRequired(minDelayMs) {
+			const delay = Math.max(0, typeof minDelayMs === "number" ? minDelayMs : 0);
+
+			setActiveIframe(null);
+			state.requiresRebind = true;
+			state.rebindNotBeforeTs = Date.now() + delay;
 		}
 
 		function postToPlayer(payload) {
@@ -185,6 +249,77 @@
 				func: "playVideo",
 				args: []
 			});
+		}
+
+		function requestAutoplayForVideo(videoKey) {
+			if (!videoKey) {
+				return false;
+			}
+
+			// One play command per new lecture bind keeps autoplay working without repeated resets.
+			return requestPlayWithCooldown("new-video-bind", 400);
+		}
+
+		function requestPlayWithCooldown(reason, cooldownMs) {
+			const now = Date.now();
+			const cooldown = typeof cooldownMs === "number" ? cooldownMs : 5000;
+
+			if (now - state.lastPlayAttemptAt < cooldown) {
+				return false;
+			}
+
+			const sent = playVideo();
+			if (sent) {
+				state.lastPlayAttemptAt = now;
+				log("Play requested.", { reason });
+			}
+
+			return sent;
+		}
+
+		function ensurePlayerSubscriptionForCurrentVideo() {
+			refreshActiveIframe();
+			const currentKey = state.activeVideoKey;
+
+			if (!currentKey) {
+				return false;
+			}
+
+			if (state.lastHandshakeVideoKey === currentKey) {
+				return true;
+			}
+
+			sendListeningHandshake();
+			state.lastHandshakeVideoKey = currentKey;
+			requestAutoplayForVideo(currentKey);
+			return true;
+		}
+
+		function syncPlayerState() {
+			if (!state.running) {
+				return false;
+			}
+
+			const subscribed = ensurePlayerSubscriptionForCurrentVideo();
+			updateCurrentLectureHint();
+			return subscribed;
+		}
+
+		function schedulePlayerSync(reason, delayMs) {
+			if (!state.running) {
+				return;
+			}
+
+			const delay = typeof delayMs === "number" ? delayMs : 120;
+
+			if (state.syncTimeoutId) {
+				clearTimeout(state.syncTimeoutId);
+			}
+
+			state.syncTimeoutId = setTimeout(() => {
+				state.syncTimeoutId = null;
+				syncPlayerState(reason || "scheduled-sync");
+			}, delay);
 		}
 
 		function clickElement(element) {
@@ -272,7 +407,7 @@
 			}
 
 			clickElement(button);
-			await waitFor(() => isModuleOpen(moduleCard), 5000, 150);
+			await sleep(350);
 			return isModuleOpen(moduleCard);
 		}
 
@@ -366,33 +501,12 @@
 			}
 		}
 
-		async function waitForLectureRows(moduleCard, timeoutMs) {
-			const found = await waitFor(() => getLectureRows(moduleCard).length > 0, timeoutMs || 8000, 150);
-			return found ? getLectureRows(moduleCard) : [];
-		}
-
-		async function waitForVideoChange(previousVideoKey) {
-			const changed = await waitFor(() => {
-				refreshActiveIframe();
-				const key = state.activeVideoKey;
-				return Boolean(key && key !== previousVideoKey);
-			}, 18000, 250);
-
-			if (changed) {
-				sendListeningHandshake();
-				playVideo();
-			}
-
-			return changed;
-		}
-
 		async function navigateToNextLectureOrModule(trigger) {
 			if (!state.running || state.navigationInProgress) {
 				return false;
 			}
 
 			state.navigationInProgress = true;
-			const previousVideoKey = state.activeVideoKey || getVideoKeyFromIframe(refreshActiveIframe());
 
 			try {
 				const moduleCards = getModuleCards();
@@ -409,14 +523,19 @@
 				const currentModule = moduleCards[currentModuleIndex];
 				await ensureModuleOpen(currentModule);
 
-				const rows = getLectureRows(currentModule);
+				let rows = getLectureRows(currentModule);
+				if (!rows.length) {
+					await sleep(250);
+					rows = getLectureRows(currentModule);
+				}
 				const currentLectureIndex = getCurrentLectureIndex(rows);
 
 				if (currentLectureIndex >= 0 && currentLectureIndex + 1 < rows.length) {
 					const nextLecture = rows[currentLectureIndex + 1];
 					clickElement(nextLecture);
+					markIframeRebindRequired(700);
 					log("Navigating to next lecture.", { trigger });
-					await waitForVideoChange(previousVideoKey);
+					schedulePlayerSync("next-lecture-click", 900);
 					return true;
 				}
 
@@ -434,7 +553,8 @@
 
 				let nextRows = getLectureRows(nextModule);
 				if (!nextRows.length) {
-					nextRows = await waitForLectureRows(nextModule, 10000);
+					await sleep(350);
+					nextRows = getLectureRows(nextModule);
 				}
 
 				if (!nextRows.length) {
@@ -443,8 +563,9 @@
 				}
 
 				clickElement(nextRows[0]);
+				markIframeRebindRequired(700);
 				log("Navigating to first lecture of next module.", { trigger });
-				await waitForVideoChange(previousVideoKey);
+				schedulePlayerSync("next-module-click", 900);
 				return true;
 			} catch (error) {
 				warn("Navigation failed:", error);
@@ -463,8 +584,7 @@
 				return;
 			}
 
-			refreshActiveIframe();
-			const currentVideoKey = state.activeVideoKey || "unknown-video";
+			const currentVideoKey = state.activeVideoKey || state.lastHandshakeVideoKey || "unknown-video";
 
 			if (state.lastEndedVideoKey === currentVideoKey) {
 				return;
@@ -491,15 +611,23 @@
 				}
 
 				state.delayedPlayTimeoutId = setTimeout(() => {
-					if (!state.running) {
+					state.delayedPlayTimeoutId = null;
+
+					if (!state.running || state.navigationInProgress) {
 						return;
 					}
-					playVideo();
-				}, 250);
+
+					requestPlayWithCooldown("state-recovery", 5000);
+				}, 280);
 				return;
 			}
 
 			if (playerState === 1) {
+				if (state.delayedPlayTimeoutId) {
+					clearTimeout(state.delayedPlayTimeoutId);
+					state.delayedPlayTimeoutId = null;
+				}
+
 				state.navigationLocked = false;
 				updateCurrentLectureHint();
 				return;
@@ -521,15 +649,21 @@
 				return;
 			}
 
-			refreshActiveIframe();
-
-			if (
-				state.activeIframe &&
-				state.activeIframe.contentWindow &&
-				event.source &&
-				event.source !== state.activeIframe.contentWindow
-			) {
+			const sourceIframe = getIframeByContentWindow(event.source);
+			if (!sourceIframe) {
 				return;
+			}
+
+			if (state.requiresRebind && Date.now() < state.rebindNotBeforeTs) {
+				return;
+			}
+
+			if (state.activeIframe && sourceIframe !== state.activeIframe && !state.requiresRebind) {
+				return;
+			}
+
+			if (state.activeIframe !== sourceIframe) {
+				setActiveIframe(sourceIframe);
 			}
 
 			const playerState = Number(data.info);
@@ -538,6 +672,52 @@
 			}
 
 			onPlayerStateChanged(playerState);
+		}
+
+		function onDocumentClick(event) {
+			if (!state.running) {
+				return;
+			}
+
+			const target = event.target instanceof Element ? event.target : null;
+			if (!target) {
+				return;
+			}
+
+			const lectureRow = target.closest("div.cursor-pointer");
+			if (!lectureRow) {
+				return;
+			}
+
+			if (!/\bLec\s*\d+\b/i.test(normalizeText(lectureRow.textContent))) {
+				return;
+			}
+
+			state.lastKnownLectureLabel = getLectureLabel(lectureRow);
+			markIframeRebindRequired(500);
+			schedulePlayerSync("lecture-click", 700);
+		}
+
+		function onDocumentLoad(event) {
+			if (!state.running) {
+				return;
+			}
+
+			const target = event.target;
+			if (!isYoutubeIframeElement(target)) {
+				return;
+			}
+
+			if (state.requiresRebind && Date.now() < state.rebindNotBeforeTs) {
+				return;
+			}
+
+			if (!state.requiresRebind && state.activeIframe && state.activeIframe !== target) {
+				return;
+			}
+
+			setActiveIframe(target);
+			schedulePlayerSync("iframe-load", 100);
 		}
 
 		function ensureWindowMessageListener() {
@@ -558,18 +738,24 @@
 			state.messageListenerAttached = false;
 		}
 
-		function loopTick() {
-			if (!state.running) {
+		function ensurePageEvents() {
+			if (state.pageEventsAttached) {
 				return;
 			}
 
-			refreshActiveIframe();
-			sendListeningHandshake();
-			updateCurrentLectureHint();
+			document.addEventListener("click", onDocumentClick, true);
+			document.addEventListener("load", onDocumentLoad, true);
+			state.pageEventsAttached = true;
+		}
 
-			if (!state.navigationInProgress) {
-				playVideo();
+		function removePageEvents() {
+			if (!state.pageEventsAttached) {
+				return;
 			}
+
+			document.removeEventListener("click", onDocumentClick, true);
+			document.removeEventListener("load", onDocumentLoad, true);
+			state.pageEventsAttached = false;
 		}
 
 		function start() {
@@ -579,14 +765,11 @@
 			}
 
 			state.running = true;
+			state.requiresRebind = true;
+			state.rebindNotBeforeTs = 0;
 			ensureWindowMessageListener();
-
-			if (state.loopIntervalId) {
-				clearInterval(state.loopIntervalId);
-			}
-
-			loopTick();
-			state.loopIntervalId = setInterval(loopTick, 4000);
+			ensurePageEvents();
+			schedulePlayerSync("start", 0);
 			log("Controller started.");
 		}
 
@@ -598,10 +781,13 @@
 			state.running = false;
 			state.navigationInProgress = false;
 			state.navigationLocked = false;
+			state.lastPlayAttemptAt = 0;
+			setActiveIframe(null);
+			state.rebindNotBeforeTs = 0;
 
-			if (state.loopIntervalId) {
-				clearInterval(state.loopIntervalId);
-				state.loopIntervalId = null;
+			if (state.syncTimeoutId) {
+				clearTimeout(state.syncTimeoutId);
+				state.syncTimeoutId = null;
 			}
 
 			if (state.delayedPlayTimeoutId) {
@@ -609,6 +795,7 @@
 				state.delayedPlayTimeoutId = null;
 			}
 
+			removePageEvents();
 			removeWindowMessageListener();
 			log("Controller stopped.", reason || "");
 		}
