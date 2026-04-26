@@ -1157,13 +1157,19 @@ class VtuPlaywrightBot:
 				self._apply_playback_rate(frame)
 
 			current_time = float(video_state["currentTime"])
-			if video_state["paused"] and abs(current_time - self.last_observed_time) < 0.05:
+			duration = float(video_state["duration"])
+			ended = bool(video_state["ended"]) or (duration > 0 and current_time >= (duration - 0.3))
+
+			# Ended/near-end videos are expected to stay paused; never treat that as "stuck".
+			if ended:
+				self.stuck_paused_ticks = 0
+			elif video_state["paused"] and abs(current_time - self.last_observed_time) < 0.05:
 				self.stuck_paused_ticks += 1
 			else:
 				self.stuck_paused_ticks = 0
 			self.last_observed_time = current_time
 
-			if self.stuck_paused_ticks >= STUCK_PAUSED_TICKS_FOR_RECOVERY:
+			if not ended and self.stuck_paused_ticks >= STUCK_PAUSED_TICKS_FOR_RECOVERY:
 				now = time.time()
 				if now - self.last_stuck_recovery_at >= STUCK_RECOVERY_COOLDOWN_SECONDS:
 					self.last_stuck_recovery_at = now
@@ -1181,15 +1187,10 @@ class VtuPlaywrightBot:
 			now = time.time()
 			if now - self.last_status_log_at >= 10:
 				current = video_state["currentTime"]
-				duration = video_state["duration"]
 				self._log(
 					f"State: t={current:.0f}/{duration:.0f}s rate={float(video_state.get('playbackRate') or 1.0):.2f}x paused={video_state['paused']} ended={video_state['ended']}"
 				)
 				self.last_status_log_at = now
-
-			ended = bool(video_state["ended"]) or (
-				video_state["duration"] > 0 and video_state["currentTime"] >= (video_state["duration"] - 0.3)
-			)
 
 			if ended:
 				if self.current_video_key and self.current_video_key != self.last_ended_video_key:
